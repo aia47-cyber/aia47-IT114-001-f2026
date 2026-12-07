@@ -6,6 +6,10 @@ import java.util.function.Consumer;
 
 import Project.Common.ConnectionPayload;
 import Project.Common.Constants;
+import Project.Common.BoolPayload;
+import Project.Common.Choice;
+import Project.Common.Phase;
+import Project.Common.PointsPayload;
 import Project.Common.Payload;
 import Project.Common.PayloadType;
 import Project.Common.LoggerUtil;
@@ -62,6 +66,13 @@ public class ServerThread extends BaseServerThread {
             case REVERSE:
                 processReverse(incoming);
                 break;
+            case READY:
+                processReady(incoming);
+                break;
+            // aia47 12/06/2026 Needed to route /pick to the game.
+            case PICK:
+                processPick(incoming);
+                break;
             default:
                 info("Received unsupported payload type: " + incoming.getPayloadType());
         }
@@ -69,6 +80,17 @@ public class ServerThread extends BaseServerThread {
 
     // Region used to hand off data to Server methods for processing
     // Start region for process*() methods ===================================
+    // aia47 12/06/2026 Needed to hand the pick to the Server.
+    private void processPick(Payload incoming) {
+        info("Processing pick payload");
+        Server.INSTANCE.handlePick(this, incoming.getMessage());
+    }
+
+    private void processReady(Payload incoming) {
+        info("Processing ready payload");
+        Server.INSTANCE.handleReady(this);
+    }
+
     private void processDisconnect(Payload incoming) {
         info("Processing disconnect payload");
         // aia47 11/05/2026 Passes the disconnect request to the server.
@@ -104,6 +126,66 @@ public class ServerThread extends BaseServerThread {
     // End region for process*() methods ===================================
 
     // Start region for send*() methods ===================================
+
+    protected boolean sendPlayerPoints(long clientId, int points) {
+        PointsPayload payload = new PointsPayload();
+        payload.setPayloadType(PayloadType.POINTS);
+        payload.setClientId(clientId);
+        payload.setPoints(points);
+        return sendToClient(payload);
+    }
+
+    // aia47 12/06/2026 Needed to confirm the pick back to its owner.
+    protected boolean sendChoiceConfirmation(Choice choice) {
+        Payload payload = new Payload();
+        payload.setPayloadType(PayloadType.PICK);
+        payload.setMessage(choice.getCode());
+        return sendToClient(payload);
+    }
+
+    // aia47 12/06/2026 Needed so clients know when a player is eliminated.
+    protected boolean sendEliminationStatus(long clientId, boolean isEliminated) {
+        BoolPayload payload = new BoolPayload();
+        payload.setPayloadType(PayloadType.ELIMINATED);
+        payload.setClientId(clientId);
+        payload.setValue(isEliminated);
+        return sendToClient(payload);
+    }
+
+    // aia47 12/06/2026 Needed so clients know the current round.
+    protected boolean sendRoundNumber(int round) {
+        Payload payload = new Payload();
+        payload.setPayloadType(PayloadType.ROUND);
+        payload.setMessage(String.valueOf(round));
+        return sendToClient(payload);
+    }
+
+    protected boolean sendTurnStatus(long clientId, boolean hasTakenTurn) {
+        BoolPayload payload = new BoolPayload();
+        payload.setPayloadType(PayloadType.PLAYER_TURN_STATUS);
+        payload.setClientId(clientId);
+        payload.setValue(hasTakenTurn);
+        return sendToClient(payload);
+    }
+
+    protected boolean sendGamePhase(Phase phase) {
+        if (phase == null) {
+            LoggerUtil.INSTANCE.severe("Attempting to send null game phase to client. This should not happen.");
+            return true; // returning true so we don't cause a disconnect event
+        }
+        Payload payload = new Payload();
+        payload.setPayloadType(PayloadType.GAME_PHASE_SYNC);
+        payload.setMessage(phase.name());
+        return sendToClient(payload);
+    }
+
+    protected boolean sendReadyStatus(long clientId, boolean isReady) {
+        BoolPayload payload = new BoolPayload();
+        payload.setPayloadType(PayloadType.PLAYER_READY_STATUS);
+        payload.setClientId(clientId);
+        payload.setValue(isReady);
+        return sendToClient(payload);
+    }
 
     /**
      * Sends a disconnect trigger to the client before disconnecting. This allows
@@ -166,5 +248,6 @@ public class ServerThread extends BaseServerThread {
         payload.setMessage(message);
         return sendToClient(payload);
     }
+
     // End region for send*() methods ===================================
 }
