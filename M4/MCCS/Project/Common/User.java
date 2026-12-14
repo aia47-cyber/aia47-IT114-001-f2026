@@ -3,6 +3,16 @@ package Project.Common;
 public class User {
     private long clientId = Constants.DEFAULT_CLIENT_ID;
     private String clientName;
+    private boolean ready;
+    private boolean turnTaken;
+    // aia47 12/06/2026 Needed to store the player's pick for the round.
+    private Choice choice = null;
+    // aia47 12/06/2026 Needed to keep eliminated players out of picks and win
+    // checks.
+    private boolean eliminated = false;
+    // aia47 12/06/2026 Needed so away players aren't eliminated for missing a pick.
+    private boolean away = false;
+    private int points = 0;
 
     public User() {
     }
@@ -17,6 +27,44 @@ public class User {
      */
     public long getClientId() {
         return clientId;
+    }
+
+    /**
+     * @return the points
+     */
+    public int getPoints() {
+        return points;
+    }
+
+    /**
+     * @param points the points to set
+     */
+    public void setPoints(int points) {
+        this.points = points;
+    }
+
+    public Choice getChoice() {
+        return choice;
+    }
+
+    public void setChoice(Choice choice) {
+        this.choice = choice;
+    }
+
+    public boolean isEliminated() {
+        return eliminated;
+    }
+
+    public void setEliminated(boolean eliminated) {
+        this.eliminated = eliminated;
+    }
+
+    public boolean isAway() {
+        return away;
+    }
+
+    public void setAway(boolean away) {
+        this.away = away;
     }
 
     /**
@@ -44,8 +92,35 @@ public class User {
         return String.format("%s#%s", this.clientName, this.clientId);
     }
 
+    public boolean isReady() {
+        return ready;
+    }
+
+    public void setReady(boolean ready) {
+        this.ready = ready;
+    }
+
+    public boolean isTurnTaken() {
+        return turnTaken;
+    }
+
+    public void setTurnTaken(boolean turnTaken) {
+        this.turnTaken = turnTaken;
+    }
+
+    public void resetGameState() {
+        this.ready = false;
+        this.turnTaken = false;
+        // aia47 12/06/2026 Needed so each new session starts clean.
+        this.choice = null;
+        this.eliminated = false;
+        this.away = false;
+        this.points = 0;
+    }
+
     public void reset() {
         this.clientId = Constants.DEFAULT_CLIENT_ID;
         this.clientName = null;
+        resetGameState();
     }
 }

@@ -5,6 +5,7 @@ import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.net.Socket;
 
+import Project.Common.Choice;
 import Project.Common.Payload;
 import Project.Common.TextFX;
 import Project.Common.TextFX.Color;
@@ -64,6 +65,65 @@ public abstract class BaseServerThread extends Thread {
 
     public String getDisplayName() {
         return this.user.getDisplayName();
+    }
+
+    public boolean isReady() {
+        return this.user.isReady();
+    }
+
+    public void setReady(boolean ready) {
+        this.user.setReady(ready);
+    }
+
+    public boolean isTurnTaken() {
+        return this.user.isTurnTaken();
+    }
+
+    public void setTurnTaken(boolean turnTaken) {
+        this.user.setTurnTaken(turnTaken);
+    }
+
+    // aia47 12/06/2026 Needed so the game can read and store a player's pick.
+    public Choice getChoice() {
+        return this.user.getChoice();
+    }
+
+    public void setChoice(Choice choice) {
+        this.user.setChoice(choice);
+    }
+
+    // aia47 12/06/2026 Needed so the game can track eliminated players.
+    public boolean isEliminated() {
+        return this.user.isEliminated();
+    }
+
+    public void setEliminated(boolean eliminated) {
+        this.user.setEliminated(eliminated);
+    }
+
+    // aia47 12/06/2026 Needed so away players skip the missed-pick penalty.
+    public boolean isAway() {
+        return this.user.isAway();
+    }
+
+    public void setAway(boolean away) {
+        this.user.setAway(away);
+    }
+
+    public int getPoints() {
+        return this.user.getPoints();
+    }
+
+    public void setPoints(int points) {
+        this.user.setPoints(points);
+    }
+
+    /**
+     * Resets the game state for this player. <br>
+     * Retains clientId/clientName references.
+     */
+    public void resetGameState() {
+        this.user.resetGameState();
     }
 
     /**

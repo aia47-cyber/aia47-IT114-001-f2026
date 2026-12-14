@@ -9,7 +9,11 @@ public enum Command {
     QUIT("/quit"),
     USERS("/users"),
     REVERSE("/reverse"),
-    SET_NAME("/name");
+    SET_NAME("/name"),
+    READY("/ready"),
+    VALIDATE_CLIENT("/togglecv"), // toggle client validation (for testing server-side validations)
+    // aia47 12/06/2026 Main game command added (selection for rps)
+    PICK("/pick");
 
     private final String trigger;
 
