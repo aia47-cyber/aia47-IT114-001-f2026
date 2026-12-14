@@ -370,6 +370,8 @@ public enum Client {
             LoggerUtil.INSTANCE.warning("Received invalid payload: " + payload);
             return;
         }
+        //aia47 12/13/2026 Needed to log each payload recieved from the server before routing
+        LoggerUtil.INSTANCE.info("Recieved from server: " + payload);
         switch (payload.getPayloadType()) {
             case CLIENT_ID:
                 // server is assigning this client an id; create myUser object
