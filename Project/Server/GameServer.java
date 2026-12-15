@@ -14,6 +14,7 @@ import Project.Common.Constants;
 import Project.Common.LoggerUtil;
 import Project.Common.Phase;
 import Project.Common.TimedEvent;
+import Project.Common.TimerType;
 import Project.Common.ValidationUtils;
 import Project.Exceptions.ValidationException;
 
@@ -22,15 +23,18 @@ import Project.Exceptions.ValidationException;
  *
  * Commands currently supported from clients:
  * - /ready
- * - /pick <r|p|s>
+ * - /pick <r|p|s> (plus l and k when RPS-5 is on)
+ * - /away (toggle)
+ * - settings changes from the session creator during the ready check
  */
 public class GameServer extends BaseGameServer {
 
-    private static final int MIN_PLAYERS_TO_START = 2;
+    // aia47 12/14/2026 Needed so the server and the ready panel use the same
+    // minimum.
+    private static final int MIN_PLAYERS_TO_START = Constants.REQUIRE_PLAYERS;
     private static final int READY_SECONDS = 30;
     private static final int ROUND_SECONDS = 30;
     private static final int TURN_SECONDS = 20;
-    private static final String GAME_TAG = "[Game] ";
 
     private volatile Phase phase = Phase.INACTIVE;
     private volatile TimedEvent readyTimer;
@@ -38,19 +42,44 @@ public class GameServer extends BaseGameServer {
     private volatile TimedEvent turnTimer;
     private volatile Long currentTurnPlayerId;
     private int roundNumber = 0;
+    // aia47 12/14/2026 Needed so only the first ready-check caller can change the
+    // settings.
+    private volatile Long creatorId = null;
+    // aia47 12/14/2026 Needed for the creator's RPS-5 toggle (all-session
+    // availability).
+    private volatile boolean rps5Enabled = false;
+    // aia47 12/14/2026 Needed for the creator's per-user choice cooldown toggle.
+    private volatile boolean cooldownEnabled = false;
+
+    // aia47 12/14/2026 Needed so Server only isolates spectator chat while a game
+    // is running.
+    public boolean isSessionInProgress() {
+        return phase == Phase.CHOOSING || phase == Phase.EVALUATION;
+    }
 
     // start region for lifecycle hook implementations
     @Override
-    protected void onSpectatorJoined(ServerThread client) {
+    protected synchronized void onSpectatorJoined(ServerThread client) {
         if (client == null) {
             return;
         }
+        // aia47 12/14/2026 Needed so a new client sees who is away and the current
+        // settings.
+        unicastAwayStatuses(client);
+        unicastSettings(client);
         if (phase == Phase.INACTIVE) {
-            return; // nothing to sync if the session isn't active
+            return; // nothing else to sync if the session isn't active
         }
         LoggerUtil.INSTANCE.info("[GameServer] Spectator joined: " + client.getDisplayName());
-        unicastGameMessage(client, "Joined as spectator. Current active players: " + getActivePlayerCount());
         unicastGameStateToJoiner(client);
+        // aia47 12/14/2026 Needed to announce spectators who join a running game.
+        if (isSessionInProgress()) {
+            broadcastGameMessage(client.getDisplayName() + " joined as a spectator.");
+            unicastGameMessage(client,
+                    "You're spectating. You can chat with other spectators and join the next session with Ready.");
+        } else {
+            unicastGameMessage(client, "A ready check is open. Press Ready to join this session.");
+        }
     }
 
     @Override
@@ -78,6 +107,16 @@ public class GameServer extends BaseGameServer {
         }
 
         LoggerUtil.INSTANCE.info("[GameServer] Player left: " + client.getDisplayName());
+        // aia47 12/14/2026 Needed so the settings still have an owner if the creator
+        // leaves the ready check.
+        if (creatorId != null && creatorId.longValue() == client.getClientId() && phase == Phase.READY) {
+            ServerThread next = getSortedActivePlayers().stream().findFirst().orElse(null);
+            creatorId = next == null ? null : next.getClientId();
+            broadcastSettings();
+            if (next != null) {
+                broadcastGameMessage(next.getDisplayName() + " now controls the settings.");
+            }
+        }
         if (getActivePlayerCount() == 0) {
             resetReadyTimer();
             onSessionEnd();
@@ -109,6 +148,8 @@ public class GameServer extends BaseGameServer {
         broadcastPointsReset();
         broadcastGameMessage("Session started with " + getActivePlayerCount()
                 + " players. Last player standing wins.");
+        // aia47 12/14/2026 Needed so everyone knows which options this session uses.
+        broadcastGameMessage("Settings: " + describeSettings());
         LoggerUtil.INSTANCE.info("[GameServer] onSessionStart() end");
         onRoundStart();
     }
@@ -122,6 +163,8 @@ public class GameServer extends BaseGameServer {
             if (player.isEliminated()) {
                 continue;
             }
+            // aia47 12/14/2026 Needed to remember last round's pick for the cooldown.
+            player.setLastChoice(player.getChoice());
             player.setChoice(null);
             player.setTurnTaken(false);
             broadcastTurnStatus(player.getClientId(), false);
@@ -132,8 +175,9 @@ public class GameServer extends BaseGameServer {
         roundNumber++;
         // aia47 12/06/2026 Needed so clients can show the current round.
         broadcastRoundNumber();
-        broadcastGameMessage("Round " + roundNumber + " started. Use /pick <r|p|s> within " + ROUND_SECONDS
-                + "s.");
+        String options = rps5Enabled ? "r, p, s, l or k" : "r, p or s";
+        broadcastGameMessage("Round " + roundNumber + " started. Pick " + options + " within " + ROUND_SECONDS
+                + "s." + (cooldownEnabled && roundNumber > 1 ? " Your last pick is on cooldown." : ""));
         // aia47 12/06/2026 Needed so the round closes if someone never picks.
         startRoundTimer();
         LoggerUtil.INSTANCE.info("[GameServer] onRoundStart() end");
@@ -248,6 +292,9 @@ public class GameServer extends BaseGameServer {
     @Override
     protected synchronized void onSessionEnd() {
         LoggerUtil.INSTANCE.info("[GameServer] onSessionEnd() start");
+        // aia47 12/14/2026 Needed so a cancelled ready check doesn't print a scoreboard
+        // or Game over.
+        boolean wasPlaying = isSessionInProgress();
         resetReadyTimer();
         resetTurnTimer();
         resetRoundTimer();
@@ -259,7 +306,7 @@ public class GameServer extends BaseGameServer {
         List<ServerThread> board = new ArrayList<>(getActivePlayers());
         board.sort(Comparator.comparingInt(ServerThread::getPoints).reversed()
                 .thenComparingLong(ServerThread::getClientId));
-        if (!board.isEmpty()) {
+        if (wasPlaying && !board.isEmpty()) {
             StringBuilder sb = new StringBuilder("Final scoreboard:");
             int rank = 1;
             for (ServerThread player : board) {
@@ -268,7 +315,9 @@ public class GameServer extends BaseGameServer {
             }
             broadcastGameMessage(sb.toString());
         }
-        broadcastGameMessage("Game over!");
+        if (wasPlaying) {
+            broadcastGameMessage("Game over!");
+        }
 
         // reset player data and sync changes to clients before clearing active players,
         // so that clients have a chance to update any relevant UI (like ready status)
@@ -281,9 +330,15 @@ public class GameServer extends BaseGameServer {
         broadcastReadyStatus(Constants.DEFAULT_CLIENT_ID, false);
         clearActivePlayers();
         roundNumber = 0;
+        // aia47 12/14/2026 Needed so the next ready check picks a new creator with
+        // default settings.
+        creatorId = null;
+        rps5Enabled = false;
+        cooldownEnabled = false;
+        broadcastSettings();
 
         broadcastCurrentPhase();
-        broadcastGameMessage("Session ended. Type /ready to join the next session.");
+        broadcastGameMessage("Session ended. Press Ready (or type /ready) to join the next session.");
         LoggerUtil.INSTANCE.info("[GameServer] onSessionEnd() end");
     }
     // end region for lifecycle hook implementations
@@ -354,6 +409,12 @@ public class GameServer extends BaseGameServer {
                 .allMatch(ServerThread::isTurnTaken);
     }
 
+    // aia47 12/14/2026 Needed to describe the current settings in Game Events.
+    private String describeSettings() {
+        return "RPS-5 " + (rps5Enabled ? "on (Lizard and Spock allowed)" : "off")
+                + ", choice cooldown " + (cooldownEnabled ? "on" : "off") + ".";
+    }
+
     // end region for game helpers
 
     // Start region for timer handlers ===================================
@@ -373,7 +434,12 @@ public class GameServer extends BaseGameServer {
                     checkReadyStatus();
                 }
             });
-            readyTimer.setTickCallback(time -> LoggerUtil.INSTANCE.info("[GameServer] Ready timer: " + time));
+            // aia47 12/14/2026 Needed to show the ready countdown on every client.
+            readyTimer.setTickCallback(time -> {
+                LoggerUtil.INSTANCE.info("[GameServer] Ready timer: " + time);
+                broadcastTimer(TimerType.READY, time);
+            });
+            broadcastTimer(TimerType.READY, READY_SECONDS);
             broadcastGameMessage(
                     "Ready check started. Session begins in " + READY_SECONDS + "s if enough players are ready.");
         }
@@ -383,6 +449,8 @@ public class GameServer extends BaseGameServer {
         if (readyTimer != null) {
             readyTimer.cancel();
             readyTimer = null;
+            // aia47 12/14/2026 Needed so clients stop showing the ready countdown.
+            broadcastTimer(TimerType.READY, -1);
         }
     }
 
@@ -390,8 +458,13 @@ public class GameServer extends BaseGameServer {
         // aia47 12/06/2026 Needed so an old round's timer can't close a new round.
         final TimedEvent timer = new TimedEvent(ROUND_SECONDS);
         timer.setExpireCallback(() -> onRoundTimerExpired(timer));
-        timer.setTickCallback(time -> LoggerUtil.INSTANCE.info("[GameServer] Round timer: " + time));
+        // aia47 12/14/2026 Needed to show the round countdown on every client.
+        timer.setTickCallback(time -> {
+            LoggerUtil.INSTANCE.info("[GameServer] Round timer: " + time);
+            broadcastTimer(TimerType.ROUND, time);
+        });
         roundTimer = timer;
+        broadcastTimer(TimerType.ROUND, ROUND_SECONDS);
     }
 
     // aia47 12/06/2026 Needed to close the round when time runs out.
@@ -411,6 +484,8 @@ public class GameServer extends BaseGameServer {
         if (roundTimer != null) {
             roundTimer.cancel();
             roundTimer = null;
+            // aia47 12/14/2026 Needed so clients stop showing the round countdown.
+            broadcastTimer(TimerType.ROUND, -1);
         }
     }
 
@@ -442,7 +517,7 @@ public class GameServer extends BaseGameServer {
     // start region for handle*() methods called by Server
 
     /**
-     * Handles a player's /pick. Validates it, stores the choice on the player,
+     * Handles a player's pick. Validates it, stores the choice on the player,
      * confirms it privately, and announces only that the player picked.
      */
     // aia47 12/06/2026 Needed to accept and check a player's rock/paper/scissors
@@ -452,9 +527,14 @@ public class GameServer extends BaseGameServer {
             ValidationUtils.requireParticipating(isActivePlayer(sender));
             ValidationUtils.requirePhase(phase, Phase.CHOOSING);
             ValidationUtils.requireNotEliminated(sender.isEliminated());
+            // aia47 12/14/2026 Needed so away players can't pick until they come back.
+            ValidationUtils.requireNotAway(sender.isAway());
             ValidationUtils.requireTurnNotTaken(sender.isTurnTaken());
-            String code = ValidationUtils.requireValidTurnOption(pick);
+            // aia47 12/14/2026 Needed so Lizard and Spock only work when RPS-5 is on.
+            String code = ValidationUtils.requireValidChoice(pick, rps5Enabled);
             Choice choice = Choice.fromCode(code);
+            // aia47 12/14/2026 Needed to block last round's pick when cooldown is on.
+            ValidationUtils.requireNotOnCooldown(choice, sender.getLastChoice(), cooldownEnabled);
 
             // aia47 12/06/2026 Needed to store the confirmed pick on the server-side user.
             sender.setChoice(choice);
@@ -471,11 +551,54 @@ public class GameServer extends BaseGameServer {
     }
 
     /**
+     * Toggles a user's away status. Away players stay in the session but are
+     * skipped without a penalty.
+     */
+    // aia47 12/14/2026 Needed so users can mark themselves away and back.
+    protected synchronized void handleAway(ServerThread sender) {
+        boolean nowAway = !sender.isAway();
+        sender.setAway(nowAway);
+        broadcastAwayStatus(sender.getClientId(), nowAway);
+        broadcastGameMessage(sender.getDisplayName() + (nowAway ? " is away." : " is back."));
+        // aia47 12/14/2026 Needed to end an away player's pending pick so the round
+        // isn't held up.
+        if (nowAway && phase == Phase.CHOOSING && isActivePlayer(sender)
+                && !sender.isEliminated() && !sender.isTurnTaken()) {
+            broadcastGameMessage(sender.getDisplayName() + "'s pick is skipped this round (no penalty).");
+            onTurnEnd();
+        }
+    }
+
+    /**
+     * Lets the session creator change the RPS-5 and cooldown settings during the
+     * ready check.
+     */
+    // aia47 12/14/2026 Needed so only the session creator can toggle RPS-5 and
+    // cooldown.
+    protected synchronized void handleSettings(ServerThread sender, boolean rps5, boolean cooldown) {
+        try {
+            ValidationUtils.requirePhase(phase, Phase.READY, "Settings can only be changed during the ready check.");
+            ValidationUtils.requireTrue(creatorId != null && creatorId.longValue() == sender.getClientId(),
+                    "Only the session creator can change the settings.");
+            rps5Enabled = rps5;
+            cooldownEnabled = cooldown;
+            broadcastSettings();
+            broadcastGameMessage("Settings updated: " + describeSettings());
+        } catch (ValidationException e) {
+            LoggerUtil.INSTANCE.warning("[GameServer] " + e.getMessage());
+            unicastGameMessage(sender, e.getMessage());
+            // aia47 12/14/2026 Needed so the sender's checkboxes go back to the real
+            // settings.
+            unicastSettings(sender);
+        }
+    }
+
+    /**
      * Handles a player's ready action. Validates the action, registers them as an
      * active player, and starts the ready timer. Sends an error message back to the
      * player on failure.
      */
-    public void handleReady(ServerThread sender) {
+    public synchronized void handleReady(ServerThread sender) {
         try {
             ValidationUtils.requirePhaseAtMost(phase, Phase.READY);
             ValidationUtils.requireNotAlreadyReady(isActivePlayer(sender));
@@ -483,6 +606,12 @@ public class GameServer extends BaseGameServer {
             if (phase == Phase.INACTIVE) {
                 phase = Phase.READY;
                 broadcastCurrentPhase();
+                // aia47 12/14/2026 Needed so the first ready-check caller creates the session
+                // and owns its settings.
+                creatorId = sender.getClientId();
+                broadcastSettings();
+                broadcastGameMessage(sender.getDisplayName()
+                        + " created the session and can change the settings until it starts.");
             }
 
             sender.resetGameState();
@@ -550,10 +679,60 @@ public class GameServer extends BaseGameServer {
         Server.INSTANCE.unicast(target, serverThread -> serverThread.sendRoundNumber(roundNumber));
     }
 
+    // aia47 12/14/2026 Needed so every client can gray out away users.
+    private void broadcastAwayStatus(long clientId, boolean isAway) {
+        Server.INSTANCE.sendOrDisconnect(serverThread -> serverThread.sendAwayStatus(clientId, isAway));
+    }
+
+    // aia47 12/14/2026 Needed so a new client sees who is already away.
+    private void unicastAwayStatuses(ServerThread target) {
+        for (ServerThread client : Server.INSTANCE.getConnectedClientsSnapshot()) {
+            if (client.getClientId() != target.getClientId() && client.isAway()) {
+                Server.INSTANCE.unicast(target,
+                        serverThread -> serverThread.sendAwayStatus(client.getClientId(), true));
+            }
+        }
+    }
+
+    // aia47 12/14/2026 Needed so every client sees the creator and the enabled
+    // settings.
+    private void broadcastSettings() {
+        long creator = creatorId == null ? Constants.DEFAULT_CLIENT_ID : creatorId;
+        Server.INSTANCE.sendOrDisconnect(
+                serverThread -> serverThread.sendSettings(creator, rps5Enabled, cooldownEnabled));
+    }
+
+    // aia47 12/14/2026 Needed to sync the settings to a late joiner or after a
+    // rejected change.
+    private void unicastSettings(ServerThread target) {
+        long creator = creatorId == null ? Constants.DEFAULT_CLIENT_ID : creatorId;
+        Server.INSTANCE.unicast(target,
+                serverThread -> serverThread.sendSettings(creator, rps5Enabled, cooldownEnabled));
+    }
+
+    // aia47 12/14/2026 Needed to send each countdown tick to every client.
+    private void broadcastTimer(TimerType timerType, int secondsRemaining) {
+        Server.INSTANCE.sendOrDisconnect(serverThread -> serverThread.sendTimer(timerType, secondsRemaining));
+    }
+
+    // aia47 12/14/2026 Needed so a late joiner sees the running countdown right
+    // away.
+    private void unicastCurrentTimer(ServerThread target) {
+        TimedEvent round = roundTimer;
+        TimedEvent ready = readyTimer;
+        if (round != null) {
+            int left = round.getRemainingTime();
+            Server.INSTANCE.unicast(target, serverThread -> serverThread.sendTimer(TimerType.ROUND, left));
+        } else if (ready != null) {
+            int left = ready.getRemainingTime();
+            Server.INSTANCE.unicast(target, serverThread -> serverThread.sendTimer(TimerType.READY, left));
+        }
+    }
+
     /**
-     * Sends the current phase, round, and all existing active players' ready,
-     * choice-submitted, points, and elimination state to a newly joined client.
-     * Other players' actual choices are never sent.
+     * Sends the current phase, round, settings, countdown, and all existing
+     * active players' ready, choice-submitted, points, and elimination state to a
+     * newly joined client. Other players' actual choices are never sent.
      */
     private void unicastGameStateToJoiner(ServerThread joiner) {
         if (joiner == null) {
@@ -562,6 +741,10 @@ public class GameServer extends BaseGameServer {
         unicastCurrentPhase(joiner);
         // aia47 12/06/2026 Needed so late joiners see the current round.
         unicastRoundNumber(joiner);
+        // aia47 12/14/2026 Needed so late joiners see the enabled settings and
+        // countdown.
+        unicastSettings(joiner);
+        unicastCurrentTimer(joiner);
         List<ServerThread> snapshot = new ArrayList<>(getActivePlayers());
         for (ServerThread player : snapshot) {
             if (player.getClientId() == joiner.getClientId()) {
@@ -607,8 +790,9 @@ public class GameServer extends BaseGameServer {
     }
 
     /** Sends a game message to all connected clients. */
+    // aia47 12/14/2026 Needed so game messages go to Game Events instead of chat.
     private void broadcastGameMessage(String message) {
-        Server.INSTANCE.broadcast(null, GAME_TAG + message);
+        Server.INSTANCE.sendOrDisconnect(serverThread -> serverThread.sendGameEvent(message));
     }
 
     /** Sends a game message to a single client. */
@@ -616,8 +800,7 @@ public class GameServer extends BaseGameServer {
         if (target == null) {
             return;
         }
-        final String formatted = GAME_TAG + message;
-        Server.INSTANCE.unicast(target, serverThread -> serverThread.sendMessage(formatted));
+        Server.INSTANCE.unicast(target, serverThread -> serverThread.sendGameEvent(message));
     }
 
     // end region for helper methods to send data to clients

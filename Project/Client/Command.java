@@ -12,8 +12,11 @@ public enum Command {
     SET_NAME("/name"),
     READY("/ready"),
     VALIDATE_CLIENT("/togglecv"), // toggle client validation (for testing server-side validations)
-    // aia47 12/06/2026 Main game command added (selection for rps)
-    PICK("/pick");
+    // aia47 12/06/2026 Needed so players can pick rock, paper or scissors.
+    PICK("/pick"),
+    // aia47 12/14/2026 Needed so terminal users can toggle away.
+    AWAY("/away"),
+    ;
 
     private final String trigger;
 

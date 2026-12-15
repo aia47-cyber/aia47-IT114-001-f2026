@@ -8,6 +8,9 @@ import Project.Common.ConnectionPayload;
 import Project.Common.Constants;
 import Project.Common.BoolPayload;
 import Project.Common.Choice;
+import Project.Common.SettingsPayload;
+import Project.Common.TimerPayload;
+import Project.Common.TimerType;
 import Project.Common.Phase;
 import Project.Common.PointsPayload;
 import Project.Common.Payload;
@@ -73,6 +76,14 @@ public class ServerThread extends BaseServerThread {
             case PICK:
                 processPick(incoming);
                 break;
+            // aia47 12/14/2026 Needed to route away toggles and settings changes
+            // to the game.
+            case AWAY:
+                processAway(incoming);
+                break;
+            case SETTINGS:
+                processSettings(incoming);
+                break;
             default:
                 info("Received unsupported payload type: " + incoming.getPayloadType());
         }
@@ -84,6 +95,24 @@ public class ServerThread extends BaseServerThread {
     private void processPick(Payload incoming) {
         info("Processing pick payload");
         Server.INSTANCE.handlePick(this, incoming.getMessage());
+    }
+
+    // aia47 12/14/2026 Needed to hand an away toggle to the Server.
+    private void processAway(Payload incoming) {
+        info("Processing away payload");
+        Server.INSTANCE.handleAway(this);
+    }
+
+    // aia47 12/14/2026 Needed to hand the creator's settings change to
+    // the Server.
+    private void processSettings(Payload incoming) {
+        info("Processing settings payload");
+        if (!(incoming instanceof SettingsPayload)) {
+            info("Received invalid payload for settings: " + incoming);
+            return;
+        }
+        SettingsPayload settings = (SettingsPayload) incoming;
+        Server.INSTANCE.handleSettings(this, settings.isRps5Enabled(), settings.isCooldownEnabled());
     }
 
     private void processReady(Payload incoming) {
@@ -153,6 +182,42 @@ public class ServerThread extends BaseServerThread {
     }
 
     // aia47 12/06/2026 Needed so clients know the current round.
+    // aia47 12/14/2026 Needed so every client can gray out away players.
+    protected boolean sendAwayStatus(long clientId, boolean isAway) {
+        BoolPayload payload = new BoolPayload();
+        payload.setPayloadType(PayloadType.AWAY);
+        payload.setClientId(clientId);
+        payload.setValue(isAway);
+        return sendToClient(payload);
+    }
+
+    // aia47 12/14/2026 Needed to sync the creator and their
+    // RPS-5/cooldown settings.
+    protected boolean sendSettings(long creatorId, boolean rps5Enabled, boolean cooldownEnabled) {
+        SettingsPayload payload = new SettingsPayload();
+        payload.setClientId(creatorId);
+        payload.setRps5Enabled(rps5Enabled);
+        payload.setCooldownEnabled(cooldownEnabled);
+        return sendToClient(payload);
+    }
+
+    // aia47 12/14/2026 Needed to sync the ready and round countdowns.
+    protected boolean sendTimer(TimerType timerType, int secondsRemaining) {
+        TimerPayload payload = new TimerPayload();
+        payload.setTimerType(timerType);
+        payload.setSecondsRemaining(secondsRemaining);
+        return sendToClient(payload);
+    }
+
+    // aia47 12/14/2026 Needed so game messages show in Game Events, not
+    // chat.
+    protected boolean sendGameEvent(String message) {
+        Payload payload = new Payload();
+        payload.setPayloadType(PayloadType.GAME_EVENT);
+        payload.setMessage(message);
+        return sendToClient(payload);
+    }
+
     protected boolean sendRoundNumber(int round) {
         Payload payload = new Payload();
         payload.setPayloadType(PayloadType.ROUND);

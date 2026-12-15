@@ -102,6 +102,30 @@ public enum Server {
         }
     }
 
+    // aia47 12/14/2026 Needed to pass an away toggle to the game.
+    protected synchronized void handleAway(ServerThread sender) {
+        if (!isGameServerActive()) {
+            return;
+        }
+        try {
+            gameServer.handleAway(sender);
+        } catch (Exception e) {
+            LoggerUtil.INSTANCE.severe("Game server handleAway failed", e);
+        }
+    }
+
+    // aia47 12/14/2026 Needed to pass the creator's settings change to the game.
+    protected synchronized void handleSettings(ServerThread sender, boolean rps5Enabled, boolean cooldownEnabled) {
+        if (!isGameServerActive()) {
+            return;
+        }
+        try {
+            gameServer.handleSettings(sender, rps5Enabled, cooldownEnabled);
+        } catch (Exception e) {
+            LoggerUtil.INSTANCE.severe("Game server handleSettings failed", e);
+        }
+    }
+
     /**
      * Passes user's intent to join the game session to the game session
      */
@@ -180,14 +204,17 @@ public enum Server {
      */
     protected synchronized void broadcast(ServerThread sender, String message) {
 
+        // aia47 12/14/2026 Needed so spectator chat only reaches other spectators while
+        // a game is running.
         if (isolateNonParticipantMessages
                 && sender != null
                 && isGameServerActive()
+                && gameServer.isSessionInProgress()
                 && !gameServer.isActivePlayer(sender)) {
             // Non-participant chat is multicast to other non-participants only.
             // Used to prevent non-participants from spoiling a game
+            // (the sender is included so they see their own message)
             List<ServerThread> nonParticipants = getConnectedClientsSnapshot().stream()
-                    .filter(client -> client.getClientId() != sender.getClientId())
                     .filter(client -> !gameServer.isActivePlayer(client))
                     .collect(Collectors.toList());
 
