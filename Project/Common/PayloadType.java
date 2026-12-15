@@ -24,4 +24,12 @@ public enum PayloadType {
     ELIMINATED,
     // aia47 12/06/2026 Needed so clients know the current round number.
     ROUND,
+    // aia47 12/14/2026 Needed so players can mark themselves away and back.
+    AWAY,
+    // aia47 12/14/2026 Needed to sync the creator's RPS-5 and cooldown settings.
+    SETTINGS,
+    // aia47 12/14/2026 Needed to sync the ready and round countdowns.
+    TIMER,
+    // aia47 12/14/2026 Needed so game messages show in Game Events instead of chat.
+    GAME_EVENT,
 }
