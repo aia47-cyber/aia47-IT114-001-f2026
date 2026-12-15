@@ -24,6 +24,10 @@ public final class ValidationUtils {
     private static final String DEFAULT_CURRENT_PLAYER_MESSAGE = "Please wait for your turn.";
     // aia47 12/06/2026 Needed to explain the valid picks.
     private static final String DEFAULT_TURN_OPTION_MESSAGE = "Please pick r (rock), p (paper), or s (scissors).";
+    // aia47 12/14/2026 Needed to explain the valid picks when RPS-5 is on.
+    private static final String RPS5_OPTION_MESSAGE = "Please pick r (rock), p (paper), s (scissors), l (lizard), or k (spock).";
+    private static final String DEFAULT_AWAY_MESSAGE = "You're marked away. Come back before picking.";
+    private static final String DEFAULT_COOLDOWN_MESSAGE = "%s is on cooldown because you picked it last round.";
     private static final String DEFAULT_ELIMINATED_MESSAGE = "You were eliminated and can't pick until the next session.";
 
     private ValidationUtils() {
@@ -151,6 +155,32 @@ public final class ValidationUtils {
             throw new InvalidTurnOptionException(errorMessage);
         }
         return choice.getCode();
+    }
+
+    // aia47 12/14/2026 Needed to check a pick against the choices the current
+    // settings allow.
+    public static String requireValidChoice(String value, boolean rps5Enabled) throws InvalidTurnOptionException {
+        Choice choice = Choice.fromCode(value);
+        if (choice == null || !choice.isAllowed(rps5Enabled)) {
+            throw new InvalidTurnOptionException(rps5Enabled ? RPS5_OPTION_MESSAGE : DEFAULT_TURN_OPTION_MESSAGE);
+        }
+        return choice.getCode();
+    }
+
+    // aia47 12/14/2026 Needed to stop away players from picking.
+    public static void requireNotAway(boolean away) throws ConditionValidationException {
+        if (away) {
+            throw new ConditionValidationException(DEFAULT_AWAY_MESSAGE);
+        }
+    }
+
+    // aia47 12/14/2026 Needed to block the previous round's pick when cooldown is
+    // on.
+    public static void requireNotOnCooldown(Choice choice, Choice lastChoice, boolean cooldownEnabled)
+            throws ConditionValidationException {
+        if (cooldownEnabled && choice != null && choice == lastChoice) {
+            throw new ConditionValidationException(String.format(DEFAULT_COOLDOWN_MESSAGE, choice.getDisplayName()));
+        }
     }
 
     // aia47 12/06/2026 Needed to stop eliminated players from picking.

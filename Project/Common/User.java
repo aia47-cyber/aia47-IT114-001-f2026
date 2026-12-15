@@ -12,6 +12,9 @@ public class User {
     private boolean eliminated = false;
     // aia47 12/06/2026 Needed so away players aren't eliminated for missing a pick.
     private boolean away = false;
+    // aia47 12/14/2026 Needed for the cooldown: the pick confirmed in the previous
+    // round.
+    private Choice lastChoice = null;
     private int points = 0;
 
     public User() {
@@ -57,6 +60,14 @@ public class User {
 
     public void setEliminated(boolean eliminated) {
         this.eliminated = eliminated;
+    }
+
+    public Choice getLastChoice() {
+        return lastChoice;
+    }
+
+    public void setLastChoice(Choice lastChoice) {
+        this.lastChoice = lastChoice;
     }
 
     public boolean isAway() {
@@ -114,13 +125,16 @@ public class User {
         // aia47 12/06/2026 Needed so each new session starts clean.
         this.choice = null;
         this.eliminated = false;
-        this.away = false;
+        // aia47 12/14/2026 Needed so a new session starts with no cooldown; away stays
+        // since it's per connection.
+        this.lastChoice = null;
         this.points = 0;
     }
 
     public void reset() {
         this.clientId = Constants.DEFAULT_CLIENT_ID;
         this.clientName = null;
+        this.away = false;
         resetGameState();
     }
 }

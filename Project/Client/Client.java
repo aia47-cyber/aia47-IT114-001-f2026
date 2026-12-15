@@ -5,12 +5,25 @@ import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.net.Socket;
 import java.net.UnknownHostException;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Scanner;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import Project.Client.Interfaces.IChatEvents;
+import Project.Client.Interfaces.IClientCommands;
+import Project.Client.Interfaces.IClientEvents;
+import Project.Client.Interfaces.IConnectionEvents;
+import Project.Client.Interfaces.IGameFlowEvents;
+import Project.Client.Interfaces.IGameTimerEvents;
+import Project.Client.Interfaces.IPlayerEvents;
+import Project.Client.Interfaces.IPlayerStatusEvents;
+import Project.Client.Interfaces.IRpsEvents;
 import Project.Common.Constants;
 import Project.Common.ConnectionPayload;
 import Project.Common.BoolPayload;
@@ -20,16 +33,19 @@ import Project.Common.Payload;
 import Project.Common.PayloadType;
 import Project.Common.Phase;
 import Project.Common.PointsPayload;
+import Project.Common.SettingsPayload;
 import Project.Common.TextFX;
 import Project.Common.TextFX.Color;
+import Project.Common.TimerPayload;
 import Project.Common.User;
 import Project.Common.ValidationUtils;
 import Project.Exceptions.ValidationException;
 
 /**
  * Multi-client chat client using ObjectInputStream/ObjectOutputStream.
+ * Works from the terminal (main) or behind the Swing UI (ClientUI).
  */
-public enum Client {
+public enum Client implements IClientCommands {
     INSTANCE;
 
     {
@@ -55,8 +71,14 @@ public enum Client {
     // id
     private volatile Phase currentGamePhase = Phase.INACTIVE;
     private volatile boolean isLocalValidationEnabled = true;
-    // aia47 12/06/2026 Needed to keep the round number the sends.
+    // aia47 12/06/2026 Needed to keep the round number the server sends.
     private volatile int currentRound = 0;
+    // aia47 12/14/2026 Needed sothe UI views can listen for client events
+    private final CopyOnWriteArrayList<IClientEvents> callbacks = new CopyOnWriteArrayList<>();
+    // aia47 12/14/2026 Needed to show and check against the creator's settings.
+    private volatile long sessionCreatorId = Constants.DEFAULT_CLIENT_ID;
+    private volatile boolean rps5Enabled = false;
+    private volatile boolean cooldownEnabled = false;
 
     private Client() {
         LoggerUtil.INSTANCE.info("Client Created");
@@ -70,6 +92,120 @@ public enum Client {
         return server.isConnected() && !server.isClosed()
                 && !server.isInputShutdown() && !server.isOutputShutdown();
     }
+
+    // Start region for UI callbacks ===================================
+
+    // aia47 12/14/2026 Needed so a view can subscribe to client events.
+    public void registerCallback(IClientEvents callback) {
+        if (callback != null) {
+            callbacks.addIfAbsent(callback);
+        }
+    }
+
+    // aia47 12/14/2026 Needed so a removed view stops getting events.
+    public void unregisterCallback(IClientEvents callback) {
+        callbacks.remove(callback);
+    }
+
+    // aia47 12/14/2026 Needed to send one event to every view that listens for it.
+    private <T> void notifyCallbacks(Class<T> type, Consumer<T> action) {
+        for (IClientEvents callback : callbacks) {
+            if (type.isInstance(callback)) {
+                try {
+                    action.accept(type.cast(callback));
+                } catch (Exception e) {
+                    LoggerUtil.INSTANCE.severe("UI callback failed", e);
+                }
+            }
+        }
+    }
+
+    // aia47 12/14/2026 Needed to show local notices in the console and the chat
+    // panel.
+    private void showSystem(String message, Color color) {
+        LoggerUtil.INSTANCE.info(TextFX.colorize(message, color));
+        notifyCallbacks(IChatEvents.class, cb -> cb.onSystemMessageReceived(message));
+    }
+
+    private void notifyPlayersUpdated() {
+        Map<Long, User> snapshot = getKnownUsersSnapshot();
+        notifyCallbacks(IPlayerEvents.class, cb -> cb.onPlayersUpdated(snapshot));
+    }
+
+    private void notifyPlayerStatus(User user) {
+        notifyCallbacks(IPlayerStatusEvents.class, cb -> cb.onPlayerStatusUpdated(user));
+    }
+
+    // End region for UI callbacks ===================================
+
+    // Start region for UI read-only helpers ===================================
+
+    public Phase getCurrentGamePhase() {
+        return currentGamePhase;
+    }
+
+    public int getCurrentRound() {
+        return currentRound;
+    }
+
+    public User getLocalUser() {
+        return myUser;
+    }
+
+    public boolean isLocalPlayer(long clientId) {
+        return clientId != Constants.DEFAULT_CLIENT_ID && clientId == myUser.getClientId();
+    }
+
+    // aia47 12/14/2026 Needed so the UI knows if you're in this session or only
+    // watching.
+    public boolean isLocalPlayerReady() {
+        return myUser.isReady();
+    }
+
+    // aia47 12/14/2026 Needed for the "x / y ready" count on the ready panel.
+    public int getReadyPlayerCount() {
+        return (int) knownUsers.values().stream().filter(User::isReady).count();
+    }
+
+    public String getUserDisplayName(long clientId) {
+        User user = knownUsers.get(clientId);
+        return user == null ? "Unknown#" + clientId : user.getDisplayName();
+    }
+
+    public Map<Long, User> getKnownUsersSnapshot() {
+        return new HashMap<>(knownUsers);
+    }
+
+    public long getSessionCreatorId() {
+        return sessionCreatorId;
+    }
+
+    // aia47 12/14/2026 Needed so only the creator's settings checkboxes are
+    // enabled.
+    public boolean isSessionCreator() {
+        return isLocalPlayer(sessionCreatorId);
+    }
+
+    public boolean isRps5Enabled() {
+        return rps5Enabled;
+    }
+
+    public boolean isCooldownEnabled() {
+        return cooldownEnabled;
+    }
+
+    // aia47 12/14/2026 Needed so each choice button is only enabled when that pick
+    // is allowed.
+    public boolean canPick(Choice choice) {
+        try {
+            validatePick(choice);
+            return true;
+        } catch (ValidationException e) {
+            return false;
+        }
+    }
+
+    // End region for UI read-only helpers ===================================
 
     /**
      * Opens a connection to the server at the given address and port.
@@ -122,9 +258,7 @@ public enum Client {
                         ValidationUtils.requireNotBlank(myClientName,
                                 "Set your name before connecting using `/name YourName`");
                     } catch (ValidationException e) {
-                        LoggerUtil.INSTANCE
-                                .warning(TextFX.colorize(e.getMessage(),
-                                        Color.YELLOW));
+                        showSystem(e.getMessage(), Color.YELLOW);
                         return true;
                     }
                     // strip "/connect ", split host:port
@@ -148,21 +282,23 @@ public enum Client {
             case USERS: // client-side command
                 StringBuilder sb = new StringBuilder();
                 sb.append("Known clients:\n");
-                // aia47 12/06/2026 To show picked/eliminated status; only your own pick is
-                // shown.
+                // aia47 12/06/2026 Needed to show picked/eliminated status; only your own pick
+                // is shown.
+                // aia47 12/14/2026 Needed to also show who is away.
                 knownUsers.values().forEach(c -> sb.append(String.format(
-                        "%s%s Ready:%s Picked:%s Points:%s Status:%s%s\n",
+                        "%s%s Ready:%s Picked:%s Points:%s Status:%s%s%s\n",
                         c.getDisplayName(),
                         c.getClientId() == myUser.getClientId() ? " (you)" : "",
                         c.isReady() ? "[x]" : "[ ]",
                         c.isTurnTaken() ? "[x]" : "[ ]",
                         c.getPoints(),
                         c.isEliminated() ? "Eliminated" : "Active",
+                        c.isAway() ? " Away" : "",
                         c == myUser && c.getChoice() != null ? " Choice:" + c.getChoice().getDisplayName() : "")));
                 if (currentRound > 0) {
                     sb.append("Round: ").append(currentRound);
                 }
-                LoggerUtil.INSTANCE.info(TextFX.colorize(sb.toString().trim(), Color.CYAN));
+                showSystem(sb.toString().trim(), Color.CYAN);
                 return true;
             case REVERSE:
                 // strip "/reverse" prefix and send remainder as the text to reverse
@@ -176,10 +312,9 @@ public enum Client {
                     // aia47 11/05/2026 Saves the name entered with /name.
                     myUser.setClientName(name);// temporarily hold client's desired name
                     // sendConnectionData() will trigger the server-side initialization flow
-                    LoggerUtil.INSTANCE.info(
-                            TextFX.colorize("Name set to " + name + ".", Color.GREEN));
+                    showSystem("Name set to " + name + ".", Color.GREEN);
                 } catch (ValidationException e) {
-                    LoggerUtil.INSTANCE.severe(TextFX.colorize(e.getMessage(), Color.RED));
+                    showSystem(e.getMessage(), Color.RED);
                 }
                 return true;
             case READY:
@@ -187,18 +322,137 @@ public enum Client {
                 return true;
             case VALIDATE_CLIENT:
                 isLocalValidationEnabled = !isLocalValidationEnabled;
-                LoggerUtil.INSTANCE.info(TextFX.colorize(
-                        "Client-side validation " + (isLocalValidationEnabled ? "enabled" : "disabled"),
-                        Color.GREEN));
+                showSystem("Client-side validation " + (isLocalValidationEnabled ? "enabled" : "disabled"),
+                        Color.GREEN);
                 return true;
             // aia47 12/06/2026 Needed to send the rock/paper/scissors pick.
             case PICK:
                 String pickText = text.trim().substring("/pick".length()).trim();
                 sendPick(pickText);
                 return true;
+            // aia47 12/14/2026 Needed so terminal users can toggle away too.
+            case AWAY:
+                try {
+                    sendAwayToggle();
+                } catch (ValidationException e) {
+                    showSystem(e.getMessage(), Color.YELLOW);
+                }
+                return true;
             default:
                 return false;
         }
+    }
+
+    // Start region for IClientCommands (used by the UI)
+    // ===================================
+
+    // aia47 12/14/2026 Needed so the connection screens can connect with a host,
+    // port and username.
+    @Override
+    public boolean connectToServer(String host, int port, String name) {
+        if (name == null || name.isBlank()) {
+            return false;
+        }
+        if (isConnected()) {
+            showSystem("Already connected.", Color.YELLOW);
+            return true;
+        }
+        myUser.setClientName(name.trim());
+        if (!connect(host, port)) {
+            return false;
+        }
+        try {
+            sendConnectionData(myUser.getClientName());
+            return true;
+        } catch (IOException e) {
+            LoggerUtil.INSTANCE.severe("Failed to send connection data", e);
+            return false;
+        }
+    }
+
+    // aia47 12/14/2026 Needed for the UI's Disconnect menu item.
+    @Override
+    public void disconnectFromServer() {
+        try {
+            sendDisconnect();
+        } catch (IOException e) {
+            closeServerConnection();
+        }
+    }
+
+    // aia47 12/14/2026 Needed so the chat box also accepts /commands like /users.
+    @Override
+    public void sendChatMessage(String text) {
+        try {
+            if (!processClientCommand(text)) {
+                sendMessage(text);
+            }
+        } catch (IOException e) {
+            showSystem("Couldn't send: " + e.getMessage(), Color.RED);
+        }
+    }
+
+    // aia47 12/14/2026 Needed so the ready button gets the same checks as /ready.
+    @Override
+    public void sendReadySignal() throws ValidationException {
+        if (isLocalValidationEnabled) {
+            ValidationUtils.requirePhaseAtMost(currentGamePhase, Phase.READY);
+            ValidationUtils.requireNotAlreadyReady(myUser.isReady());
+        }
+        Payload payload = new Payload();
+        payload.setPayloadType(PayloadType.READY);
+        sendSafely(payload);
+    }
+
+    // aia47 12/14/2026 Needed so the choice buttons get the same checks as /pick.
+    @Override
+    public void sendPickChoice(Choice choice) throws ValidationException {
+        if (isLocalValidationEnabled) {
+            validatePick(choice);
+        }
+        sendSafely(buildPickPayload(choice == null ? "" : choice.getCode()));
+    }
+
+    // aia47 12/14/2026 Needed so the creator's checkboxes send the new settings.
+    @Override
+    public void sendSettings(boolean rps5, boolean cooldown) throws ValidationException {
+        if (isLocalValidationEnabled) {
+            ValidationUtils.requirePhase(currentGamePhase, Phase.READY,
+                    "Settings can only be changed during the ready check.");
+            ValidationUtils.requireTrue(isSessionCreator(), "Only the session creator can change the settings.");
+        }
+        SettingsPayload payload = new SettingsPayload();
+        payload.setRps5Enabled(rps5);
+        payload.setCooldownEnabled(cooldown);
+        sendSafely(payload);
+    }
+
+    @Override
+    public void setDisplayName(String name) {
+        myUser.setClientName(name);
+    }
+
+    // aia47 12/14/2026 Needed for the Away/Back button and /away.
+    @Override
+    public void sendAwayToggle() throws ValidationException {
+        ValidationUtils.requireTrue(isConnected(), "You're not connected.");
+        Payload payload = new Payload();
+        payload.setPayloadType(PayloadType.AWAY);
+        sendSafely(payload);
+    }
+
+    // End region for IClientCommands ===================================
+
+    // aia47 12/14/2026 Needed so the terminal and the buttons use the same pick
+    // checks.
+    private void validatePick(Choice choice) throws ValidationException {
+        ValidationUtils.requirePhase(currentGamePhase, Phase.CHOOSING);
+        ValidationUtils.requireParticipating(myUser.isReady());
+        ValidationUtils.requireNotEliminated(myUser.isEliminated());
+        ValidationUtils.requireNotAway(myUser.isAway());
+        ValidationUtils.requireTurnNotTaken(myUser.isTurnTaken());
+        ValidationUtils.requireValidChoice(choice == null ? null : choice.getCode(), rps5Enabled);
+        ValidationUtils.requireNotOnCooldown(choice, myUser.getLastChoice(), cooldownEnabled);
     }
 
     // Start region for send*() methods ===================================
@@ -215,46 +469,40 @@ public enum Client {
 
         if (isLocalValidationEnabled) {
             try {
-                ValidationUtils.requirePhase(currentGamePhase, Phase.CHOOSING);
-                ValidationUtils.requireParticipating(myUser.isReady());
-                ValidationUtils.requireNotEliminated(myUser.isEliminated());
-                ValidationUtils.requireTurnNotTaken(myUser.isTurnTaken());
-                validatedTurnAction = ValidationUtils.requireValidTurnOption(validatedTurnAction);
+                validatedTurnAction = ValidationUtils.requireValidChoice(validatedTurnAction, rps5Enabled);
+                validatePick(Choice.fromCode(validatedTurnAction));
             } catch (ValidationException e) {
-                LoggerUtil.INSTANCE.warning(TextFX.colorize(e.getMessage(), Color.YELLOW));
+                showSystem(e.getMessage(), Color.YELLOW);
                 return;
             }
         }
 
+        sendToServer(buildPickPayload(validatedTurnAction));
+    }
+
+    // aia47 12/14/2026 Needed so /pick and the buttons build the same payload.
+    private Payload buildPickPayload(String code) {
         Payload payload = new Payload();
         payload.setPayloadType(PayloadType.PICK);
-        payload.setMessage(validatedTurnAction);
-        sendToServer(payload);
+        payload.setMessage(code);
+        return payload;
     }
 
     /**
      * Sends a ready-check action to the server.
      */
     private void sendReady() throws IOException {
-        if (isLocalValidationEnabled) {
-            try {
-                ValidationUtils.requirePhaseAtMost(currentGamePhase, Phase.READY);
-                ValidationUtils.requireNotAlreadyReady(myUser.isReady());
-            } catch (ValidationException e) {
-                LoggerUtil.INSTANCE.warning(TextFX.colorize(e.getMessage(), Color.YELLOW));
-                return;
-            }
+        try {
+            sendReadySignal();
+        } catch (ValidationException e) {
+            showSystem(e.getMessage(), Color.YELLOW);
         }
-
-        Payload payload = new Payload();
-        payload.setPayloadType(PayloadType.READY);
-        sendToServer(payload);
     }
 
     /**
      * Sends a client connect command to the server with this client's name. <br>
      * Wraps the name in a ConnectionPayload object with PayloadType.CLIENT_CONNECT.
-     * 
+     *
      * @param clientName
      * @throws IOException
      */
@@ -268,7 +516,7 @@ public enum Client {
     /**
      * Sends a disconnect command to the server. <br>
      * Wraps the command in a Payload object with PayloadType.DISCONNECT.
-     * 
+     *
      * @throws IOException
      */
     private void sendDisconnect() throws IOException {
@@ -281,7 +529,7 @@ public enum Client {
     /**
      * Sends a reverse command to the server with the text to reverse. <br>
      * Wraps the text in a Payload object with PayloadType.REVERSE.
-     * 
+     *
      * @param text
      * @throws IOException
      */
@@ -295,7 +543,7 @@ public enum Client {
     /**
      * Sends a chat message to the server to be broadcast to other clients. <br>
      * Wraps incoming data in Payload object with PayloadType.MESSAGE.
-     * 
+     *
      * @param text
      * @throws IOException
      */
@@ -307,12 +555,22 @@ public enum Client {
         sendToServer(payload);
     }
 
-    private void sendToServer(Payload outgoingPayload) throws IOException {
+    // aia47 12/14/2026 Needed so UI actions report send errors instead of throwing
+    // IOException.
+    private void sendSafely(Payload payload) {
+        try {
+            sendToServer(payload);
+        } catch (IOException e) {
+            showSystem("Couldn't send to the server: " + e.getMessage(), Color.RED);
+        }
+    }
+
+    private synchronized void sendToServer(Payload outgoingPayload) throws IOException {
         if (isConnected()) {
             out.writeObject(outgoingPayload);
             out.flush();
         } else {
-            LoggerUtil.INSTANCE.warning("Not connected to server (hint: type `/connect host:port`)");
+            showSystem("Not connected to server (hint: type `/connect host:port`)", Color.YELLOW);
         }
     }
     // End region for send*() methods ===================================
@@ -349,9 +607,8 @@ public enum Client {
             }
         } catch (IOException e) {
             // non-recoverable: stream broken, exit loop
-            if (isRunning) {
+            if (isRunning && server != null) {
                 LoggerUtil.INSTANCE.severe("Connection dropped");
-                e.printStackTrace();
             }
         } finally {
             closeServerConnection();
@@ -362,7 +619,7 @@ public enum Client {
     /**
      * Routes incoming Payloads from the server to the appropriate handler based on
      * the PayloadType.
-     * 
+     *
      * @param payload
      */
     private void processPayload(Payload payload) {
@@ -370,8 +627,13 @@ public enum Client {
             LoggerUtil.INSTANCE.warning("Received invalid payload: " + payload);
             return;
         }
-        //aia47 12/13/2026 Needed to log each payload recieved from the server before routing
-        LoggerUtil.INSTANCE.info("Recieved from server: " + payload);
+        // aia47 12/13/2026 Needed to log each payload received from the server before
+        // routing.
+        // aia47 12/14/2026 Needed to skip the once-a-second timer ticks so the log
+        // stays readable.
+        if (payload.getPayloadType() != PayloadType.TIMER) {
+            LoggerUtil.INSTANCE.info("Received from server: " + payload);
+        }
         switch (payload.getPayloadType()) {
             case CLIENT_ID:
                 // server is assigning this client an id; create myUser object
@@ -417,6 +679,20 @@ public enum Client {
             case POINTS:
                 processPoints(payload);
                 break;
+            // aia47 12/14/2026 Needed to handle game events, away status, settings and
+            // countdowns.
+            case GAME_EVENT:
+                processGameEvent(payload);
+                break;
+            case AWAY:
+                processAwayStatus(payload);
+                break;
+            case SETTINGS:
+                processSettings(payload);
+                break;
+            case TIMER:
+                processTimer(payload);
+                break;
             default:
                 LoggerUtil.INSTANCE.warning("Received unhandled payload type: " + payload.getPayloadType());
         }
@@ -434,6 +710,7 @@ public enum Client {
             // reset points trigger for all users (if needing to reset during a session)
             knownUsers.forEach((key, user) -> user.setPoints(0));
             LoggerUtil.INSTANCE.info(TextFX.colorize("All users' points reset", Color.YELLOW));
+            notifyPlayersUpdated();
             return;
         }
         User user = knownUsers.get(clientId);
@@ -448,7 +725,9 @@ public enum Client {
                     String.format("%s now has %d points", user.getDisplayName(), points),
                     Color.YELLOW));
         }
-
+        // aia47 12/14/2026 Needed so the user list re-sorts by points.
+        notifyPlayerStatus(user);
+        notifyCallbacks(IGameFlowEvents.class, cb -> cb.onPlayerPointsChanged(clientId, points));
     }
 
     // aia47 12/06/2026 Needed to save and show your own confirmed pick.
@@ -460,6 +739,10 @@ public enum Client {
         }
         myUser.setChoice(choice);
         LoggerUtil.INSTANCE.info(TextFX.colorize("You picked " + choice.getDisplayName() + ".", Color.GREEN));
+        // aia47 12/14/2026 Needed so only your own UI shows your pick.
+        notifyCallbacks(IRpsEvents.class, cb -> cb.onLocalChoiceUpdated(choice));
+        notifyCallbacks(IGameFlowEvents.class,
+                cb -> cb.onGameMessageReceived("You picked " + choice.getDisplayName() + "."));
     }
 
     // aia47 12/06/2026 Needed to update the local copy when someone is eliminated.
@@ -479,15 +762,70 @@ public enum Client {
             String who = user == myUser ? "You have" : user.getDisplayName() + " has";
             LoggerUtil.INSTANCE.info(TextFX.colorize(who + " been eliminated.", Color.RED));
         }
+        // aia47 12/14/2026 Needed so the user list marks eliminated players.
+        notifyPlayerStatus(user);
     }
 
     // aia47 12/06/2026 Needed to keep track of the round number.
     private void processRoundNumber(Payload payload) {
         try {
             currentRound = Integer.parseInt(payload.getMessage());
+            // aia47 12/14/2026 Needed so Game Events shows the round number.
+            int round = currentRound;
+            notifyCallbacks(IRpsEvents.class, cb -> cb.onRoundUpdated(round));
         } catch (NumberFormatException e) {
             LoggerUtil.INSTANCE.warning("Received invalid ROUND payload: " + payload.getMessage());
         }
+    }
+
+    // aia47 12/14/2026 Needed to show server game messages in Game Events.
+    private void processGameEvent(Payload payload) {
+        String message = payload.getMessage();
+        LoggerUtil.INSTANCE.info(TextFX.colorize("[Game] " + message, Color.YELLOW));
+        notifyCallbacks(IGameFlowEvents.class, cb -> cb.onGameMessageReceived(message));
+    }
+
+    // aia47 12/14/2026 Needed to update the local copy when someone goes away or
+    // comes back.
+    private void processAwayStatus(Payload payload) {
+        if (!(payload instanceof BoolPayload)) {
+            LoggerUtil.INSTANCE.warning("Expected BoolPayload for AWAY, got: " + payload.getClass());
+            return;
+        }
+        BoolPayload bp = (BoolPayload) payload;
+        User user = knownUsers.get(bp.getClientId());
+        if (user == null) {
+            return;
+        }
+        user.setAway(bp.getValue());
+        notifyPlayerStatus(user);
+    }
+
+    // aia47 12/14/2026 Needed to keep the creator and enabled settings in sync.
+    private void processSettings(Payload payload) {
+        if (!(payload instanceof SettingsPayload)) {
+            LoggerUtil.INSTANCE.warning("Expected SettingsPayload for SETTINGS, got: " + payload.getClass());
+            return;
+        }
+        SettingsPayload sp = (SettingsPayload) payload;
+        sessionCreatorId = sp.getClientId();
+        rps5Enabled = sp.isRps5Enabled();
+        cooldownEnabled = sp.isCooldownEnabled();
+        long creator = sessionCreatorId;
+        boolean rps5 = rps5Enabled;
+        boolean cooldown = cooldownEnabled;
+        notifyCallbacks(IRpsEvents.class, cb -> cb.onSettingsUpdated(creator, rps5, cooldown));
+    }
+
+    // aia47 12/14/2026 Needed to show the ready and round countdowns.
+    private void processTimer(Payload payload) {
+        if (!(payload instanceof TimerPayload)) {
+            LoggerUtil.INSTANCE.warning("Expected TimerPayload for TIMER, got: " + payload.getClass());
+            return;
+        }
+        TimerPayload tp = (TimerPayload) payload;
+        notifyCallbacks(IGameTimerEvents.class,
+                cb -> cb.onGameTimerUpdated(tp.getTimerType(), tp.getSecondsRemaining()));
     }
 
     private void processTurnStatus(Payload payload) {
@@ -501,17 +839,28 @@ public enum Client {
             // reset trigger for all users; update entire knownUsers cache
             knownUsers.forEach((key, user) -> user.setTurnTaken(false));
             LoggerUtil.INSTANCE.info(TextFX.colorize("All users' turn status reset", Color.YELLOW));
+            notifyPlayersUpdated();
             return;
         }
         User user = knownUsers.get(bp.getClientId());
         if (user == null) {
             return;
         }
+        boolean wasTaken = user.isTurnTaken();
         user.setTurnTaken(bp.getValue());
         // aia47 12/06/2026 Needed to clear your old pick when a new round starts.
         if (!bp.getValue()) {
+            // aia47 12/14/2026 Needed to remember last round's pick so the UI can disable
+            // it for the cooldown.
+            user.setLastChoice(user.getChoice());
             user.setChoice(null);
+            if (user == myUser) {
+                notifyCallbacks(IRpsEvents.class, cb -> cb.onLocalChoiceUpdated(null));
+            }
+        } else if (!wasTaken) {
+            notifyCallbacks(IGameFlowEvents.class, cb -> cb.onPlayerTurnCompleted(bp.getClientId()));
         }
+        notifyPlayerStatus(user);
         // Uncomment for debugging local state synchronization from server turn-status
         // payloads.
         // LoggerUtil.INSTANCE.info(TextFX.colorize(
@@ -533,6 +882,11 @@ public enum Client {
             // option 2: reset all game-related status (cheaper)
             knownUsers.forEach((key, user) -> user.resetGameState());
             LoggerUtil.INSTANCE.info(TextFX.colorize("All users' ready status reset", Color.YELLOW));
+            // aia47 12/14/2026 Needed so the UI clears badges and returns to the ready
+            // panel.
+            notifyCallbacks(IPlayerStatusEvents.class, IPlayerStatusEvents::onAllPlayerStatusesReset);
+            notifyCallbacks(IRpsEvents.class, cb -> cb.onLocalChoiceUpdated(null));
+            notifyPlayersUpdated();
             return;
         }
 
@@ -541,6 +895,8 @@ public enum Client {
             return;
         }
         user.setReady(bp.getValue());
+        // aia47 12/14/2026 Needed so the ready count and badges update.
+        notifyPlayerStatus(user);
         // Uncomment for debugging local state synchronization from server ready-status
         // payloads.
         // LoggerUtil.INSTANCE.info(TextFX.colorize(
@@ -557,6 +913,9 @@ public enum Client {
         try {
             currentGamePhase = Phase.valueOf(phaseValue.trim().toUpperCase());
             LoggerUtil.INSTANCE.info(TextFX.colorize("[Game] Phase: " + currentGamePhase, Color.YELLOW));
+            // aia47 12/14/2026 Needed so the UI switches panels with the phase.
+            Phase phase = currentGamePhase;
+            notifyCallbacks(IGameFlowEvents.class, cb -> cb.onGamePhaseUpdated(phase));
         } catch (IllegalArgumentException e) {
             LoggerUtil.INSTANCE.warning("Received unknown game phase: " + phaseValue);
         }
@@ -565,24 +924,28 @@ public enum Client {
     private void processReverse(Payload payload) {
         // reversed text response from server; print it with a different color
         LoggerUtil.INSTANCE.info(TextFX.colorize(payload.getMessage(), Color.PURPLE));
+        notifyCallbacks(IChatEvents.class, cb -> cb.onChatMessageReceived(payload.getMessage()));
     }
 
     /**
      * Processes a MESSAGE payload from the server
-     * 
+     *
      * @param payload
      */
     private void processMessage(Payload payload) {
         // regular chat message from another client; just print it
         // aia47 11/05/2026 Prints a chat message from another client.
         LoggerUtil.INSTANCE.info(TextFX.colorize(payload.getMessage(), Color.BLUE));
+        // aia47 12/14/2026 Needed so chat shows in the chat panel, apart from game
+        // events.
+        notifyCallbacks(IChatEvents.class, cb -> cb.onChatMessageReceived(payload.getMessage()));
     }
 
     /**
      * Processes SERVER_JOIN, SERVER_LEAVE, and SERVER_SYNC payloads, which all
      * share the same format.
      * Updates the knownUsers cache and prints join/leave messages as appropriate.
-     * 
+     *
      * @param payload
      */
     private void processClientStatus(Payload payload) {
@@ -602,7 +965,9 @@ public enum Client {
         User incomingUserData = new User(clientId, clientName);
         switch (type) {
             case SERVER_JOIN: // new client joined; print join message then fall through to add to knownUsers
-                LoggerUtil.INSTANCE.info(TextFX.colorize(incomingUserData.getDisplayName() + " joined", Color.GREEN));
+                if (clientId != myUser.getClientId()) {
+                    showSystem(incomingUserData.getDisplayName() + " joined", Color.GREEN);
+                }
                 // intentional fall-through: SERVER_JOIN and SERVER_SYNC both need putIfAbsent
             case SERVER_SYNC: // silent sync of existing clients on initial connect; just add to known users
                 knownUsers.putIfAbsent(clientId, incomingUserData);
@@ -611,7 +976,7 @@ public enum Client {
                 User removedUser = knownUsers.remove(incomingUserData.getClientId());
                 if (removedUser != null) {
                     // only inform if we actually knew about the user
-                    LoggerUtil.INSTANCE.info(TextFX.colorize(removedUser.getDisplayName() + " left", Color.RED));
+                    showSystem(removedUser.getDisplayName() + " left", Color.RED);
                 }
                 break;
 
@@ -619,12 +984,14 @@ public enum Client {
                 LoggerUtil.INSTANCE.warning(TextFX.colorize("Unknown status type: " + type, Color.YELLOW));
                 break;
         }
+        // aia47 12/14/2026 Needed so the user list adds or removes the user.
+        notifyPlayersUpdated();
     }
 
     /**
      * Processes a CLIENT_ID payload from the server, which assigns this client its
      * unique id and name.
-     * 
+     *
      * @param payload
      */
     private void processClientId(Payload payload) {
@@ -643,6 +1010,10 @@ public enum Client {
         knownUsers.put(assignedId, myUser);
         // aia47 11/05/2026 Shows the connection confirmation.
         LoggerUtil.INSTANCE.info(TextFX.colorize("Connected", Color.GREEN));
+        // aia47 12/14/2026 Needed so the UI moves from the connection screens to the
+        // game.
+        notifyCallbacks(IConnectionEvents.class, cb -> cb.onConnected(myUser));
+        notifyPlayersUpdated();
     }
     // End region for process*() methods ===================================
 
@@ -676,12 +1047,17 @@ public enum Client {
         LoggerUtil.INSTANCE.info("Client terminated");
     }
 
-    private void closeServerConnection() {
+    private synchronized void closeServerConnection() {
+        // aia47 12/14/2026 Needed so the UI is told about a disconnect only once.
+        boolean hadConnection = server != null;
         // aia47 11/05/2026 Clears the saved users and resets this client.
         knownUsers.clear();
         myUser.reset();
         currentGamePhase = Phase.INACTIVE;
         currentRound = 0;
+        sessionCreatorId = Constants.DEFAULT_CLIENT_ID;
+        rps5Enabled = false;
+        cooldownEnabled = false;
         try {
             if (out != null) {
                 LoggerUtil.INSTANCE.info("Closing output stream");
@@ -707,6 +1083,13 @@ public enum Client {
             }
         } catch (IOException e) {
             e.printStackTrace();
+        }
+        server = null;
+        out = null;
+        in = null;
+        if (hadConnection) {
+            notifyCallbacks(IConnectionEvents.class, IConnectionEvents::onDisconnected);
+            notifyPlayersUpdated();
         }
     }
 

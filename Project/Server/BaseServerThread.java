@@ -101,6 +101,15 @@ public abstract class BaseServerThread extends Thread {
         this.user.setEliminated(eliminated);
     }
 
+    // aia47 12/14/2026 Needed for the cooldown check on the server.
+    public Choice getLastChoice() {
+        return this.user.getLastChoice();
+    }
+
+    public void setLastChoice(Choice lastChoice) {
+        this.user.setLastChoice(lastChoice);
+    }
+
     // aia47 12/06/2026 Needed so away players skip the missed-pick penalty.
     public boolean isAway() {
         return this.user.isAway();
